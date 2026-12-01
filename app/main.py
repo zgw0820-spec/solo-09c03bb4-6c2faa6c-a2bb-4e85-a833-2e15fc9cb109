@@ -10,27 +10,15 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 
 from .models import PublishRequest, validate_team
+from .proxy import (
+    build_relay_response,
+    filter_request_headers,
+)
 from .routing import Rule
 from .store import RuleStore
-
-_HOP_BY_HOP = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    }
-)
-# 响应体经 httpx 解码后，这两个头不再适用，由本服务按实际内容重设。
-_SKIP_RESPONSE_HEADERS = _HOP_BY_HOP | {"content-length", "content-encoding"}
-_SKIP_REQUEST_HEADERS = _HOP_BY_HOP | {"host", "content-length"}
 
 
 def load_backends() -> dict[str, str]:
@@ -60,7 +48,8 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        timeout = float(os.environ.get("UPSTREAM_TIMEOUT", "10.0"))
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             app.state.client = client
             yield
 
@@ -142,13 +131,17 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
         base = backend_map[rule.backend]
         query = request.url.query
         url = base + path + ("?" + query if query else "")
-        headers = {
-            k: v
-            for k, v in request.headers.items()
-            if k.lower() not in _SKIP_REQUEST_HEADERS
-        }
+        # Range / If-Range 等条件请求头原样转发，源站据此决定 206 或 200。
+        headers = filter_request_headers(request.headers)
+        upstream_request = request.app.state.client.build_request(
+            "GET", url, headers=headers
+        )
         try:
-            upstream = await request.app.state.client.get(url, headers=headers)
+            # stream=True：响应头到达即返回，响应体按固定大小块边收边发，
+            # 代理内存占用不随制品体积增长。
+            upstream = await request.app.state.client.send(
+                upstream_request, stream=True
+            )
         except httpx.TimeoutException:
             return JSONResponse(
                 status_code=504,
@@ -159,15 +152,13 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
                 status_code=502,
                 content={"detail": "backend unreachable", "backend": rule.backend},
             )
-        resp = Response(content=upstream.content, status_code=upstream.status_code)
-        raw = [
-            (k.encode("latin-1"), v.encode("latin-1"))
-            for k, v in upstream.headers.multi_items()
-            if k.lower() not in _SKIP_RESPONSE_HEADERS
-        ]
-        raw.append((b"content-length", str(len(upstream.content)).encode()))
-        resp.raw_headers = raw
-        return resp
+
+        # 响应头（状态码、Content-Encoding、ETag、Content-Digest、
+        # Content-Range、Content-Length 等）原样透传；响应体按源站
+        # 原始字节分块中继。源站提前断开时迭代器抛 UpstreamTruncatedError，
+        # 此时响应头已发出，ASGI 服务器会中断下游连接，客户端据此识别
+        # 下载失败（定长缺字节 / 分块缺结束帧），而不是收到完整的假象。
+        return build_relay_response(upstream)
 
     return app
 

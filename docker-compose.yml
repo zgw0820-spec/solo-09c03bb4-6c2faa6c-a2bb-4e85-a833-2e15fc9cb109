@@ -1,4 +1,4 @@
-# 单域名 GET 代理 + 三个本地样例后端。
+# 单域名 GET 代理 + 三个本地样例后端 + 一个制品源站。
 # 后端不暴露端口，全部流量经代理 http://localhost:8080 进出。
 services:
   proxy:
@@ -10,11 +10,13 @@ services:
       BACKENDS: >-
         {"alpha": "http://backend-alpha:9001",
          "beta":  "http://backend-beta:9002",
-         "gamma": "http://backend-gamma:9003"}
+         "gamma": "http://backend-gamma:9003",
+         "artifacts": "http://backend-artifacts:9004"}
     depends_on:
       - backend-alpha
       - backend-beta
       - backend-gamma
+      - backend-artifacts
 
   backend-alpha:
     image: shared-domain-proxy:latest
@@ -36,3 +38,12 @@ services:
     environment:
       BACKEND_NAME: gamma
       PORT: "9003"
+
+  # 制品源站：/artifacts/<name> 提供 gzip 制品，支持 Range/If-Range、
+  # 分块传输（?chunked=1）与截断演示（?truncate=N）。
+  backend-artifacts:
+    image: shared-domain-proxy:latest
+    command: ["python", "/app/backends/sample_backend.py"]
+    environment:
+      BACKEND_NAME: artifacts
+      PORT: "9004"

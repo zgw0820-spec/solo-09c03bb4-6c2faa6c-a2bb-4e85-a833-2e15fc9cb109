@@ -4,6 +4,41 @@
 放在同一张路由表里，各团队通过发布 API **整组替换**自己的规则；发布会校验——只要
 有其他团队原先接到的任一路径会被改投，整批退回。
 
+## GET 转发的字节语义（制品下载）
+
+代理对 GET 响应做**逐块流式中继**（`app/proxy.py`），关键保证：
+
+- **源站字节原样转发，绝不解压/改写**。用 `httpx` 的 `aiter_raw()` 取原始
+  （gzip）字节，因此 `Content-Encoding`、强校验 `ETag`、RFC 9530
+  `Content-Digest`、`Content-Range` 全部按源站形态保留——ETag 描述的就是
+  代理实际发出的字节，单段 `Range` 的合法 `206` 不会被误转成 502。
+- **Range / If-Range 透传**。请求头只过滤 hop-by-hop 与 `Host`，条件请求头
+  原样送源站：同版续取得到可拼回同版整包的 `206`；源站换版导致 `If-Range`
+  不匹配时，源站回 `200` 新整包，代理照转，客户端收下新版本。
+- **定长与分块都支持**。源站给 `Content-Length` 就走定长（头原样保留）；
+  源站用 `Transfer-Encoding: chunked` 时，该头作为 hop-by-hop 被剥除，
+  下游由 ASGI 服务器自动改用分块传输。
+- **每路下载内存有固定上限**。中继块大小固定为 64 KiB（`CHUNK_SIZE`），
+  边收边发，稳态内存约为块大小的常数倍，与制品总体积无关。
+- **源站提前断开可被客户端识别**。定长响应收不满 `Content-Length`、或分块
+  流缺少结束帧时，代理抛出 `UpstreamTruncatedError`；此时响应头已发出，
+  ASGI 服务器中断下游连接（定长缺字节 / 分块无结束帧），客户端收到明确的
+  传输错误，而不是一个看似完整的截断制品。
+
+### 样例制品源站
+
+`backends/sample_backend.py` 在普通 JSON 回显之外，于 `/artifacts/<name>`
+提供 gzip 制品端点（仅标准库）：
+
+| 用法 | 行为 |
+|---|---|
+| `GET /artifacts/x` | gzip 整包，带 `ETag`、`Content-Digest`、`Accept-Ranges` |
+| `GET /artifacts/x?version=2` | 换版：压缩字节与 ETag 同时变化 |
+| `Range: bytes=a-b` | 单段范围 → `206` + `Content-Range`（多段/非法回退整包 200） |
+| `If-Range: <etag>` | 与当前 ETag 不符则忽略 Range，回 `200` 新整包 |
+| `?chunked=1` | 分块传输，无 `Content-Length` |
+| `?truncate=N` | 只发前 N 字节就断开（定长缺字节 / 分块缺结束帧），演示截断 |
+
 ## 快速开始
 
 ```bash
@@ -84,21 +119,27 @@ PYTHONPATH=. pytest tests/ -q
 
 ## 实测
 
-- `pytest tests/`：**62 passed**（匹配语义、发布校验、冲突检测、代理转发端到端、并发）。
-- `scripts/demo_requests.sh` 已对本机真实进程（uvicorn + 3 个样例后端）完整跑通：
-  发布/替换、最长前缀与精确优先转发、404、两类 409（抢同路径、抢子树区域）、
-  用 409 返回的路径发 GET 验证去向未变、根前缀共存、本团队改投后端。
-- 本环境无 Docker，`docker compose` 未实际启动；compose 配置已做 YAML 校验，
-  Dockerfile 与本地运行命令一致（同一镜像跑代理和样例后端）。
+- `pytest tests/`：**85 passed**（匹配语义、发布校验、冲突检测、代理转发、
+  并发，以及 gzip 字节透传、Range/If-Range、分块、截断与内存上限的端到端）。
+  其中截断与线上压缩字节的校验跑在线程内真实 uvicorn + 真实样例后端上。
+- `scripts/demo_requests.sh` 已对本机真实进程（uvicorn + 4 个样例后端）完整
+  跑通（退出码 0），覆盖：发布/替换/冲突全流程；gzip 整包头透传与 `file(1)`
+  识别；两段 `206` 续传拼接的 sha256 与整包一致；`If-Range` 同版 206 / 换版
+  200；分块重组字节一致；定长截断与分块截断均被 curl 以退出码 18
+  （CURLE_PARTIAL_FILE）识别为失败。
+- 本环境无 Docker 守护进程，`docker compose` 未实际启动；compose 配置已做
+  YAML 校验，Dockerfile 与本地运行命令一致（同一镜像跑代理和样例后端）。
 
 ## 限制与未完成项
 
 - 规则表在**内存**中，重启即丢失（未做持久化/快照文件）。
 - 仅支持 **GET**；非 GET 一律 405。
 - 管理 API **无鉴权**（内网前提；如需可接网关或加 token）。
-- 后端为静态预置（`BACKENDS` 环境变量），无健康检查、无负载均衡；后端超时 10s，
-  不可达返回 502、超时 504。
-- 响应体整体缓冲后返回（未做流式）；转发头做了 hop-by-hop 过滤，未透传 `Host`。
+- 后端为静态预置（`BACKENDS` 环境变量），无健康检查、无负载均衡；后端
+  超时由 `UPSTREAM_TIMEOUT`（默认 10s）控制，不可达返回 502、超时 504。
+- 转发头做了 hop-by-hop 过滤，未透传 `Host`；不跟随重定向（3xx 原样转客户端）。
+- 多段 `Range`（multipart/byteranges）不在代理内解析，源站如何响应就如何
+  转发；样例源站对多段范围回退整包 200。
 - 区域冲突的“可复现路径”用随机探针段生成并在新旧两表上验证后才返回；理论上
   极端构造的规则路径可能让探针需要多次尝试（实现里重试 8 次后兜底）。
 - 请求路径按 FastAPI 解码后的字符串匹配，未对 `%2F` 等编码做额外归一化。
